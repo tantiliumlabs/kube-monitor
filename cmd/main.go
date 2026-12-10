@@ -187,6 +187,7 @@ func main() {
 		}
 	}
 	detector := anomaly.NewDetector(config.AnomalyZThreshold, config.AnomalyWindowSize)
+	podFailures := anomaly.NewPodFailureDetector()
 	publisher := anomalypub.NewPublisher() // nil when RABBITMQ_URL is unset
 	defer publisher.Close()
 
@@ -196,7 +197,7 @@ func main() {
 		}); err != nil {
 			log.Fatalf("Failed to generate report: %v", err)
 		}
-		captureSnapshot(ctx, clientset, metricsClient, config.ClusterID, tsStore, detector, publisher)
+		captureSnapshot(ctx, clientset, metricsClient, config.ClusterID, tsStore, detector, podFailures, publisher)
 		if config.EnableDetailedMetrics {
 			if err := updateDetailedMetrics(ctx, clientset, config.MetricsTopNamespaces); err != nil {
 				log.Printf("Failed to update detailed metrics: %v", err)
@@ -227,7 +228,7 @@ func main() {
 	}); err != nil {
 		log.Printf("Failed to generate initial report: %v", err)
 	}
-	captureSnapshot(ctx, clientset, metricsClient, config.ClusterID, tsStore, detector, publisher)
+	captureSnapshot(ctx, clientset, metricsClient, config.ClusterID, tsStore, detector, podFailures, publisher)
 
 	if config.EnableDetailedMetrics {
 		if err := updateDetailedMetrics(ctx, clientset, config.MetricsTopNamespaces); err != nil {
@@ -258,7 +259,7 @@ func main() {
 			}); err != nil {
 				log.Printf("Failed to generate report: %v", err)
 			}
-			captureSnapshot(ctx, clientset, metricsClient, config.ClusterID, tsStore, detector, publisher)
+			captureSnapshot(ctx, clientset, metricsClient, config.ClusterID, tsStore, detector, podFailures, publisher)
 		case <-detailedC:
 			if err := updateDetailedMetrics(ctx, clientset, config.MetricsTopNamespaces); err != nil {
 				log.Printf("Failed to update detailed metrics: %v", err)
@@ -393,6 +394,7 @@ func captureSnapshot(
 	clusterID string,
 	tsStore storeport.TimeSeriesStore,
 	detector *anomaly.Detector,
+	podFailures *anomaly.PodFailureDetector,
 	publisher *anomalypub.Publisher,
 ) {
 	snapCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -421,6 +423,12 @@ func captureSnapshot(
 		MemoryAllocatableBytes: ch.ResourceUsage.ClusterMemoryAllocatableBytes,
 	}
 
+	// Failing pods, by namespace: these say whose problem it is.
+	namespaces := namespacePods(ch)
+	if events := podFailures.Observe(clusterID, ch.Timestamp, namespaces); len(events) > 0 {
+		publisher.Publish(ctx, events)
+	}
+
 	if err := tsStore.Append(ctx, pt); err != nil {
 		log.Printf("[snapshot] store append failed: %v", err)
 		return
@@ -431,10 +439,37 @@ func captureSnapshot(
 	if err != nil || len(recent) < detector.MinWindowSize {
 		return
 	}
-	events := detector.Detect(recent)
+	var events []anomaly.AnomalyEvent
+	for _, ev := range detector.Detect(recent) {
+		// Already reported above, by namespace.
+		if len(namespaces) > 0 && anomaly.IsPodFailure(ev.Metric) {
+			continue
+		}
+		events = append(events, ev)
+	}
 	if len(events) > 0 {
 		publisher.Publish(ctx, events)
 	}
+}
+
+// namespacePods is every namespace's failing pods, or nothing when the
+// per-namespace check failed.
+func namespacePods(ch *health.ClusterHealth) []anomaly.NamespacePods {
+	out := make([]anomaly.NamespacePods, 0, len(ch.NamespaceHealth))
+	for ns, h := range ch.NamespaceHealth {
+		n := anomaly.NamespacePods{Namespace: ns, Failed: h.PodStatus.FailedPods}
+		seen := map[string]bool{}
+		for _, pod := range h.PodStatus.CrashLoopingPods {
+			// "namespace/pod", listed once per crashing container.
+			name := strings.TrimPrefix(pod, ns+"/")
+			if !seen[name] {
+				seen[name] = true
+				n.CrashLooping = append(n.CrashLooping, name)
+			}
+		}
+		out = append(out, n)
+	}
+	return out
 }
 
 // historyHandler returns the stored metric snapshots for a cluster.
