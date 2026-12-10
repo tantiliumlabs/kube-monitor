@@ -91,3 +91,26 @@ func TestFailedPodSeverityAndNamespaces(t *testing.T) {
 		t.Fatalf("got %+v", got)
 	}
 }
+
+func TestPodsThatHaveNotStarted(t *testing.T) {
+	d := NewPodFailureDetector()
+	in := []NamespacePods{{
+		Namespace:   "vcluster-acme",
+		Unstartable: []StuckPod{{"web-1", "ImagePullBackOff"}},
+		Pending:     []StuckPod{{"db-0", "Unschedulable"}},
+	}}
+	d.Observe("dev", time.Now(), in)
+	got := d.Observe("dev", time.Now(), in)
+	if len(got) != 2 {
+		t.Fatalf("got %+v", got)
+	}
+	pending, bad := got[0], got[1]
+	if bad.Metric != "unstartable_pod_count" || bad.Severity != SeverityHigh || bad.Resource != "pod/web-1" ||
+		bad.Message != "1 pod can't start in namespace vcluster-acme: web-1 (ImagePullBackOff)" {
+		t.Errorf("bad image: %+v", bad)
+	}
+	if pending.Metric != "pending_pod_count" || pending.Severity != SeverityMedium ||
+		pending.Message != "1 pod still waiting to start in namespace vcluster-acme: db-0 (Unschedulable)" {
+		t.Errorf("pending: %+v", pending)
+	}
+}

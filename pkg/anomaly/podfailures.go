@@ -24,7 +24,19 @@ type NamespacePods struct {
 	Namespace    string
 	CrashLooping []string // pod names
 	Failed       int
+	Unstartable  []StuckPod // can't start: a bad image, a missing Secret
+	Pending      []StuckPod // still waiting: no node has room, a volume isn't ready
 }
+
+// StuckPod is a pod that hasn't started, and why.
+type StuckPod struct{ Name, Reason string }
+
+// Metrics for pods that haven't started. Unlike the others these have no
+// cluster-wide version.
+const (
+	metricUnstartable = "unstartable_pod_count"
+	metricPending     = "pending_pod_count"
+)
 
 // PodFailureDetector reports failing pods by namespace, so a problem can be
 // traced to the tenant it belongs to. The Detector only sees cluster totals.
@@ -43,6 +55,7 @@ type podProblem struct {
 	counts   []int // the latest checks, oldest first
 	reported int   // the count last reported; 0 before the first report
 	pods     []string
+	reasons  map[string]string // by pod, for pods that haven't started
 }
 
 func NewPodFailureDetector() *PodFailureDetector {
@@ -53,6 +66,7 @@ func NewPodFailureDetector() *PodFailureDetector {
 func (d *PodFailureDetector) Observe(clusterID string, at time.Time, namespaces []NamespacePods) []AnomalyEvent {
 	now := map[podProblemKey]int{}
 	pods := map[podProblemKey][]string{}
+	reasons := map[podProblemKey]map[string]string{}
 	for _, n := range namespaces {
 		if len(n.CrashLooping) > 0 {
 			k := podProblemKey{n.Namespace, "crash_loop_count"}
@@ -60,6 +74,17 @@ func (d *PodFailureDetector) Observe(clusterID string, at time.Time, namespaces 
 		}
 		if n.Failed > 0 {
 			now[podProblemKey{n.Namespace, "failed_pod_count"}] = n.Failed
+		}
+		for metric, stuck := range map[string][]StuckPod{metricUnstartable: n.Unstartable, metricPending: n.Pending} {
+			k := podProblemKey{n.Namespace, metric}
+			for _, p := range stuck {
+				if reasons[k] == nil {
+					reasons[k] = map[string]string{}
+				}
+				reasons[k][p.Name] = p.Reason
+				pods[k] = append(pods[k], p.Name)
+				now[k]++
+			}
 		}
 	}
 	for k := range now {
@@ -71,7 +96,7 @@ func (d *PodFailureDetector) Observe(clusterID string, at time.Time, namespaces 
 	var events []AnomalyEvent
 	for k, p := range d.problems {
 		if now[k] > 0 {
-			p.pods = pods[k]
+			p.pods, p.reasons = pods[k], reasons[k]
 		}
 		p.counts = append(p.counts, now[k])
 		if len(p.counts) > podChecksKept {
@@ -92,7 +117,7 @@ func (d *PodFailureDetector) Observe(clusterID string, at time.Time, namespaces 
 			Value:      float64(count),
 			Baseline:   float64(p.reported),
 			Severity:   podSeverity(k.metric, count),
-			Message:    podMessage(k, count, p.pods),
+			Message:    podMessage(k, count, p),
 			DetectedAt: at,
 		}
 		if len(p.pods) > 0 {
@@ -111,21 +136,34 @@ func (d *PodFailureDetector) Observe(clusterID string, at time.Time, namespaces 
 	return events
 }
 
-// IsPodFailure reports whether metric is one PodFailureDetector covers.
+// IsPodFailure reports whether metric is a cluster total that
+// PodFailureDetector covers by namespace.
 func IsPodFailure(metric string) bool {
 	return metric == "crash_loop_count" || metric == "failed_pod_count"
 }
 
 func podSeverity(metric string, count int) Severity {
-	if metric == "crash_loop_count" || count >= failedPodsHigh {
+	switch metric {
+	case "crash_loop_count", metricUnstartable:
 		return SeverityHigh
+	case "failed_pod_count":
+		if count >= failedPodsHigh {
+			return SeverityHigh
+		}
 	}
+	// Pending pods may only be waiting for a node, so they don't start an
+	// investigation.
 	return SeverityMedium
 }
 
-func podMessage(k podProblemKey, count int, pods []string) string {
+func podMessage(k podProblemKey, count int, p *podProblem) string {
 	what := "failed"
-	if k.metric == "crash_loop_count" {
+	switch k.metric {
+	case metricUnstartable:
+		what = "can't start"
+	case metricPending:
+		what = "still waiting to start"
+	case "crash_loop_count":
 		what = "keep crashing"
 		if count == 1 {
 			what = "keeps crashing"
@@ -136,11 +174,18 @@ func podMessage(k podProblemKey, count int, pods []string) string {
 		noun = "pod"
 	}
 	msg := fmt.Sprintf("%d %s %s in namespace %s", count, noun, what, k.namespace)
-	if len(pods) > podsNamed {
-		pods = pods[:podsNamed]
+	named := make([]string, 0, podsNamed)
+	for _, pod := range p.pods {
+		if len(named) == podsNamed {
+			break
+		}
+		if r := p.reasons[pod]; r != "" {
+			pod += " (" + r + ")"
+		}
+		named = append(named, pod)
 	}
-	if len(pods) > 0 {
-		msg += ": " + strings.Join(pods, ", ")
+	if len(named) > 0 {
+		msg += ": " + strings.Join(named, ", ")
 	}
 	return msg
 }
