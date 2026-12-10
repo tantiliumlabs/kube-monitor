@@ -370,6 +370,11 @@ func findStuckPods(pods []v1.Pod, now time.Time) []StuckPod {
 	return stuck
 }
 
+// Fault reports whether the pod can't start because of something in it, such
+// as its image or a missing Secret, rather than still waiting for a node or a
+// volume.
+func (s StuckPod) Fault() bool { return stuckWaitingReasons[s.Reason] }
+
 func stuckReason(pod *v1.Pod) string {
 	for _, statuses := range [][]v1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses} {
 		for _, cs := range statuses {
@@ -758,6 +763,7 @@ func checkNamespaceHealth(ctx context.Context, clientset *kubernetes.Clientset, 
 					}
 				}
 			}
+			ps.StuckPods = findStuckPods(pods.Items, time.Now())
 			nsHealth.PodStatus = ps
 		}
 

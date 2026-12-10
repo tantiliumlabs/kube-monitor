@@ -467,6 +467,20 @@ func namespacePods(ch *health.ClusterHealth) []anomaly.NamespacePods {
 				n.CrashLooping = append(n.CrashLooping, name)
 			}
 		}
+		for _, pod := range h.PodStatus.StuckPods {
+			switch {
+			case pod.Reason == "RunContainerError":
+				// A crash loop between two restarts, not a second problem.
+				if !seen[pod.Name] {
+					seen[pod.Name] = true
+					n.CrashLooping = append(n.CrashLooping, pod.Name)
+				}
+			case pod.Fault():
+				n.Unstartable = append(n.Unstartable, anomaly.StuckPod{Name: pod.Name, Reason: pod.Reason})
+			default:
+				n.Pending = append(n.Pending, anomaly.StuckPod{Name: pod.Name, Reason: pod.Reason})
+			}
+		}
 		out = append(out, n)
 	}
 	return out
