@@ -33,6 +33,8 @@ type AnomalyEvent struct {
 	Baseline   float64   `json:"baseline"` // rolling mean at detection time
 	StdDev     float64   `json:"std_dev"`
 	Severity   Severity  `json:"severity"`
+	Namespace  string    `json:"namespace,omitempty"` // empty for cluster-wide metrics
+	Resource   string    `json:"resource,omitempty"`  // e.g. pod/web-1
 	Message    string    `json:"message"`
 	DetectedAt time.Time `json:"detected_at"`
 }
